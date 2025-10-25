@@ -1,0 +1,110 @@
+version: "3.8"
+
+services:
+    x-discord-bot:
+        build: .
+        image: x-discord-bot:latest
+        container_name: x-discord-bot
+        restart: unless-stopped
+        environment:
+            - X_API_BEARER_TOKEN=${X_API_BEARER_TOKEN}
+            - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
+            - DISCORD_MONITORING_WEBHOOK_URL=${DISCORD_MONITORING_WEBHOOK_URL}
+            - X_USER_ID=${X_USER_ID}
+            - X_USERNAME=${X_USERNAME}
+            - TZ=Europe/Paris
+        volumes:
+            - ./data:/app/data
+            - ./logs:/app/logs
+        command: >
+            sh -c '
+              echo "Starting X Discord Bot daemon..."
+              echo "Timezone: $${TZ}"
+              echo "Starting cron scheduler..."
+
+              # Create log directory
+              mkdir -p /app/logs
+
+              # Create wrapper script with monitoring
+              cat > /app/run-with-monitoring.sh << "EOF"
+            #!/bin/sh
+            set -e
+
+            LOG_FILE="/app/logs/bot-$(date +%Y%m%d).log"
+            ERROR_LOG="/app/logs/error-$(date +%Y%m%d).log"
+
+            echo "=== Run started at $(date) ===" >> "$${LOG_FILE}"
+
+            # Run the bot and capture output
+            if ! /app/x-discord-bot >> "$${LOG_FILE}" 2>&1; then
+              EXIT_CODE=$$?
+              ERROR_MSG=$(tail -20 "$${LOG_FILE}")
+
+              echo "=== ERROR at $(date) ===" >> "$${ERROR_LOG}"
+              echo "$${ERROR_MSG}" >> "$${ERROR_LOG}"
+
+              # Send alert to monitoring webhook if configured
+              if [ -n "$${DISCORD_MONITORING_WEBHOOK_URL}" ]; then
+                curl -X POST "$${DISCORD_MONITORING_WEBHOOK_URL}" \
+                  -H "Content-Type: application/json" \
+                  -d "{
+                    \"embeds\": [{
+                      \"title\": \"🚨 X Discord Bot Error\",
+                      \"description\": \"The bot encountered an error during execution.\",
+                      \"color\": 15158332,
+                      \"fields\": [
+                        {
+                          \"name\": \"Exit Code\",
+                          \"value\": \"$${EXIT_CODE}\",
+                          \"inline\": true
+                        },
+                        {
+                          \"name\": \"Timestamp\",
+                          \"value\": \"$(date -Iseconds)\",
+                          \"inline\": true
+                        },
+                        {
+                          \"name\": \"Error Details\",
+                          \"value\": \"\`\`\`$${ERROR_MSG}\`\`\`\"
+                        }
+                      ],
+                      \"footer\": {
+                        \"text\": \"Bot: @$${X_USERNAME}\"
+                      }
+                    }]
+                  }" 2>&1 >> "$${ERROR_LOG}"
+              fi
+
+              exit $${EXIT_CODE}
+            fi
+
+            echo "=== Run completed successfully at $(date) ===" >> "$${LOG_FILE}"
+            EOF
+
+              chmod +x /app/run-with-monitoring.sh
+
+              # Create crontab file
+              cat > /tmp/crontab.txt << "EOF"
+            # Run every hour at minute 0
+            0 * * * * /app/run-with-monitoring.sh
+
+            # Health check - log status every 6 hours
+            0 */6 * * * echo "Health check OK at $(date)" >> /app/logs/health.log
+            EOF
+
+              # Install crontab
+              crontab /tmp/crontab.txt
+
+              # Start cron in foreground
+              crond -f -l 2
+            '
+
+    # Optional: Log viewer service
+    logs:
+        image: alpine:latest
+        container_name: x-discord-bot-logs
+        volumes:
+            - ./logs:/logs:ro
+        command: tail -f /logs/bot-$(date +%Y%m%d).log
+        profiles:
+            - debug
